@@ -13,15 +13,18 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/openlibrecommunity/olcrtc/internal/control"
 	"github.com/openlibrecommunity/olcrtc/internal/crypto"
 	"github.com/openlibrecommunity/olcrtc/internal/handshake"
+	"github.com/openlibrecommunity/olcrtc/internal/common"
 	"github.com/openlibrecommunity/olcrtc/internal/logger"
 	"github.com/openlibrecommunity/olcrtc/internal/muxconn"
 	"github.com/openlibrecommunity/olcrtc/internal/names"
+	"github.com/openlibrecommunity/olcrtc/internal/protect"
 	"github.com/openlibrecommunity/olcrtc/internal/runtime"
 	"github.com/openlibrecommunity/olcrtc/internal/transport"
 	"github.com/xtaci/smux"
@@ -47,6 +50,12 @@ var (
 	ErrSOCKSAuthFailed = errors.New("SOCKS5 authentication failed")
 	// ErrSOCKSCredTooLong is returned when a SOCKS5 username or password exceeds 255 bytes.
 	ErrSOCKSCredTooLong = errors.New("socks5 user/pass exceeds 255 bytes")
+)
+
+// UDP ASSOCIATE reply format constants.
+const (
+	socks5CmdConnect      = 0x01
+	socks5CmdUDPAssociate = 0x03
 )
 
 // Client handles local SOCKS5 connections and tunnels them to the server.
@@ -614,10 +623,11 @@ func (c *Client) handleSocks5(_ context.Context, conn net.Conn) {
 		return
 	}
 
-	targetAddr, targetPort, err := c.socks5Request(conn)
+	targetAddr, targetPort, cmd, err := c.socks5Request(conn)
 	if err != nil {
 		return
 	}
+	logger.Infof("socks5 cmd=%d addr=%s port=%d", cmd, targetAddr, targetPort)
 
 	c.sessMu.RLock()
 	sess := c.session
@@ -627,6 +637,12 @@ func (c *Client) handleSocks5(_ context.Context, conn net.Conn) {
 		return
 	}
 
+	if cmd == socks5CmdUDPAssociate {
+		logger.Infof("socks5 cmd=udp_associate bind_addr=%s bind_port=%d", targetAddr, targetPort)
+		c.tunnelUDP(conn, sess, targetAddr, targetPort)
+		return
+	}
+	logger.Infof("socks5 cmd=connect target=%s:%d", targetAddr, targetPort)
 	c.tunnel(conn, sess, targetAddr, targetPort)
 }
 
@@ -749,27 +765,28 @@ func (c *Client) socks5UserPassAuth(conn net.Conn) error {
 	return nil
 }
 
-func (c *Client) socks5Request(conn net.Conn) (string, int, error) {
+func (c *Client) socks5Request(conn net.Conn) (string, int, byte, error) {
 	header := make([]byte, 4)
 	if _, err := io.ReadFull(conn, header); err != nil {
-		return "", 0, fmt.Errorf("read socks5 request: %w", err)
+		return "", 0, 0, fmt.Errorf("read socks5 request: %w", err)
 	}
-	if header[1] != 1 {
-		return "", 0, fmt.Errorf("%w: %d", ErrUnsupportedSOCKSCommand, header[1])
+	cmd := header[1]
+	if cmd != socks5CmdConnect && cmd != socks5CmdUDPAssociate {
+		return "", 0, 0, fmt.Errorf("%w: %d", ErrUnsupportedSOCKSCommand, cmd)
 	}
 
 	addr, err := c.readSocks5Addr(conn, header[3])
 	if err != nil {
-		return "", 0, err
+		return "", 0, 0, err
 	}
 
 	portBuf := make([]byte, 2)
 	if _, err := io.ReadFull(conn, portBuf); err != nil {
-		return "", 0, fmt.Errorf("read socks5 port: %w", err)
+		return "", 0, 0, fmt.Errorf("read socks5 port: %w", err)
 	}
 	port := int(binary.BigEndian.Uint16(portBuf))
 
-	return addr, port, nil
+	return addr, port, cmd, nil
 }
 
 func (c *Client) readSocks5Addr(conn net.Conn, addrType byte) (string, error) {
@@ -790,9 +807,145 @@ func (c *Client) readSocks5Addr(conn net.Conn, addrType byte) (string, error) {
 			return "", fmt.Errorf("read socks5 domain: %w", err)
 		}
 		return string(buf), nil
+	case 4: // IPv6
+		buf := make([]byte, 16)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			return "", fmt.Errorf("read socks5 ipv6: %w", err)
+		}
+		return net.IP(buf).String(), nil
 	default:
 		return "", fmt.Errorf("%w: %d", ErrUnsupportedAddressType, addrType)
 	}
+}
+
+func (c *Client) tunnelUDP(conn net.Conn, sess *smux.Session, targetAddr string, targetPort int) {
+	// open UDP listener bound to loopback so the SOCKS5 client and the
+	// UDP-reply path share the same local address.  Replies from the server
+	// are written back to the original sender.
+	udpLn, err := protect.NewUDPListener().ListenPacket(context.Background(), "udp4", "127.0.0.1:0")
+	if err != nil {
+		logger.Warnf("UDP listen failed: %v", err)
+		_, _ = conn.Write(replyHostUnreachable())
+		return
+	}
+	defer func() { _ = udpLn.Close() }()
+
+	udpAddr := udpLn.LocalAddr().(*net.UDPAddr)
+
+	// SOCKS5 UDP ASSOCIATE reply: BND.ADDR=127.0.0.1 + BND.PORT
+	reply := make([]byte, 0, 10)
+	reply = append(reply, 5, 0, 0, 1) // version, success, RSV, ATYP=IPv4
+	reply = append(reply, udpAddr.IP.To4()...)
+	reply = append(reply, byte(udpAddr.Port>>8), byte(udpAddr.Port))
+	if _, err := conn.Write(reply); err != nil {
+		return
+	}
+
+	// open a smux stream for UDP relay
+	stream, err := sess.OpenStream()
+	if err != nil {
+		logger.Warnf("UDP stream open failed: %v", err)
+		return
+	}
+	defer func() { _ = stream.Close() }()
+
+	// send UDP request to server
+	reqJSON, _ := json.Marshal(map[string]any{
+		"cmd":   "udp",
+		"addr":  targetAddr,
+		"port":  targetPort,
+		"proto": "udp",
+	})
+	_ = stream.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_, _ = stream.Write(reqJSON)
+	_ = stream.SetWriteDeadline(time.Time{})
+
+	ack := make([]byte, 1)
+	_ = stream.SetReadDeadline(time.Now().Add(15 * time.Second))
+	if _, err := io.ReadFull(stream, ack); err != nil || ack[0] != 0x00 {
+		logger.Warnf("UDP handshake failed: %v ack=%v", err, ack)
+		return
+	}
+	_ = stream.SetReadDeadline(time.Time{})
+
+	logger.Infof("udp associate local relay listening on %s for requested dst=%s:%d", udpAddr.String(), targetAddr, targetPort)
+
+	controlClosed := make(chan struct{})
+	go func() {
+		defer close(controlClosed)
+		buf := make([]byte, 1)
+		for {
+			_, err := conn.Read(buf)
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	// relay between local UDP and smux stream
+	var clientAddr atomic.Pointer[net.Addr]
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pktBuf := make([]byte, 64*1024)
+		for {
+			select {
+			case <-controlClosed:
+				return
+			default:
+			}
+			n, ca, rerr := udpLn.ReadFrom(pktBuf)
+			if n > 0 {
+				// latch the first sender as the SOCKS5 UDP client
+				if clientAddr.Load() == nil {
+					addrCopy := ca
+					clientAddr.Store(&addrCopy)
+				}
+				if n < 10 {
+					continue
+				}
+				pkt, err := common.DecodeSOCKS5UDPHeader(pktBuf[:n])
+				if err != nil {
+					logger.Warnf("udp associate dropped malformed/fragmented packet size=%d err=%v", n, err)
+					continue
+				}
+				if err := common.WriteUDPDatagramPacket(stream, pkt); err != nil {
+					return
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	for {
+		select {
+		case <-controlClosed:
+			_ = stream.Close()
+			<-done
+			return
+		default:
+		}
+		_ = stream.SetReadDeadline(time.Now().Add(30 * time.Second))
+		pkt, err := common.ReadUDPDatagramFrame(stream, common.UDPFrameMaxLen)
+		_ = stream.SetReadDeadline(time.Time{})
+		if err != nil {
+			break
+		}
+		frame, err := common.EncodeSOCKS5UDPPacket(pkt)
+		if err != nil {
+			logger.Warnf("udp associate encode response failed: %v", err)
+			break
+		}
+		_ = udpLn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if addr := clientAddr.Load(); addr != nil {
+			_, _ = udpLn.WriteTo(frame, *addr)
+		}
+		_ = udpLn.SetWriteDeadline(time.Time{})
+	}
+
+	<-done
 }
 
 func replySuccess() []byte {

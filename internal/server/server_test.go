@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openlibrecommunity/olcrtc/internal/common"
 	"github.com/openlibrecommunity/olcrtc/internal/control"
 	cryptopkg "github.com/openlibrecommunity/olcrtc/internal/crypto"
 	"github.com/openlibrecommunity/olcrtc/internal/muxconn"
@@ -288,6 +289,156 @@ func TestDialProxyError(t *testing.T) {
 	s := &Server{socksProxyAddr: testConnectAddr, socksProxyPort: 1}
 	if _, err := s.dial(ConnectRequest{Addr: "example.com", Port: 443}); err == nil || !strings.Contains(err.Error(), "failed to dial proxy") { //nolint:lll // long test description
 		t.Fatalf("dial() error = %v", err)
+	}
+}
+
+func TestListenUDPRejectsUpstreamSOCKSProxy(t *testing.T) {
+	s := &Server{socksProxyAddr: testConnectAddr, socksProxyPort: 1080}
+	if _, err := s.listenUDP(); err == nil || !strings.Contains(err.Error(), "udp over upstream socks5 proxy is not implemented") {
+		t.Fatalf("listenUDP() error = %v", err)
+	}
+}
+
+func TestDispatchUDPRejectsUpstreamSOCKSProxy(t *testing.T) {
+	a, b := net.Pipe()
+	defer func() {
+		_ = a.Close()
+		_ = b.Close()
+	}()
+
+	serverSess, err := smux.Server(a, smuxConfig(0))
+	if err != nil {
+		t.Fatalf("smux.Server() error = %v", err)
+	}
+	defer func() { _ = serverSess.Close() }()
+	clientSess, err := smux.Client(b, smuxConfig(0))
+	if err != nil {
+		t.Fatalf("smux.Client() error = %v", err)
+	}
+	defer func() { _ = clientSess.Close() }()
+
+	s := &Server{socksProxyAddr: testConnectAddr, socksProxyPort: 1080}
+	go func() {
+		stream, err := serverSess.AcceptStream()
+		if err == nil {
+			s.dispatchUDP(stream, ConnectRequest{Cmd: udpCommand, Addr: "1.1.1.1", Port: 53, Proto: "udp"}, "sid")
+		}
+	}()
+
+	stream, err := clientSess.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream() error = %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+	ack := make([]byte, 1)
+	_ = stream.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	_, err = io.ReadFull(stream, ack)
+	if err == nil {
+		t.Fatal("dispatchUDP unexpectedly sent ack with unsupported upstream proxy")
+	}
+}
+
+func TestListenUDPWithoutProxy(t *testing.T) {
+	s := &Server{}
+	conn, err := s.listenUDP()
+	if err != nil {
+		t.Fatalf("listenUDP() error = %v", err)
+	}
+	_ = conn.Close()
+}
+
+func TestDispatchUDPWritesSourceAddressBack(t *testing.T) {
+	udpLn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP() error = %v", err)
+	}
+	defer func() { _ = udpLn.Close() }()
+
+	go func() {
+		buf := make([]byte, 64*1024)
+		n, addr, err := udpLn.ReadFromUDP(buf)
+		if err == nil {
+			_, _ = udpLn.WriteToUDP(buf[:n], addr)
+		}
+	}()
+
+	a, b := net.Pipe()
+	defer func() {
+		_ = a.Close()
+		_ = b.Close()
+	}()
+	serverSess, err := smux.Server(a, smuxConfig(0))
+	if err != nil {
+		t.Fatalf("smux.Server() error = %v", err)
+	}
+	defer func() { _ = serverSess.Close() }()
+	clientSess, err := smux.Client(b, smuxConfig(0))
+	if err != nil {
+		t.Fatalf("smux.Client() error = %v", err)
+	}
+	defer func() { _ = clientSess.Close() }()
+
+	s := &Server{}
+	go func() {
+		stream, err := serverSess.AcceptStream()
+		if err == nil {
+			s.dispatchUDP(stream, ConnectRequest{Cmd: udpCommand, Addr: udpLn.LocalAddr().(*net.UDPAddr).IP.String(), Port: udpLn.LocalAddr().(*net.UDPAddr).Port, Proto: "udp"}, "sid")
+		}
+	}()
+
+	stream, err := clientSess.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream() error = %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+	ack := make([]byte, 1)
+	if _, err := io.ReadFull(stream, ack); err != nil {
+		t.Fatalf("read udp ack: %v", err)
+	}
+	if ack[0] != 0x00 {
+		t.Fatalf("udp ack = %v, want 0x00", ack)
+	}
+	pkt := common.UDPDatagramPacket{Host: udpLn.LocalAddr().(*net.UDPAddr).IP.String(), Port: udpLn.LocalAddr().(*net.UDPAddr).Port, Payload: []byte("ping")}
+	go func() {
+		_ = common.WriteUDPDatagramPacket(stream, pkt)
+	}()
+	resp, err := common.ReadUDPDatagramFrame(stream, common.UDPFrameMaxLen)
+	if err != nil {
+		t.Fatalf("ReadUDPDatagramFrame() error = %v", err)
+	}
+	if resp.Host == "::1" {
+		resp.Host = "127.0.0.1"
+	}
+	if resp.Host != udpLn.LocalAddr().(*net.UDPAddr).IP.String() || resp.Port != udpLn.LocalAddr().(*net.UDPAddr).Port || !bytes.Equal(resp.Payload, []byte("ping")) {
+		t.Fatalf("resp = %+v", resp)
+	}
+}
+
+func TestDecodeSOCKS5UDPHeaderRejectsFragmentedPacket(t *testing.T) {
+	frame := []byte{0, 0, 1, 1, 127, 0, 0, 1, 0, 53, 1}
+	if _, err := common.DecodeSOCKS5UDPHeader(frame); err == nil {
+		t.Fatal("DecodeSOCKS5UDPHeader() unexpectedly accepted fragmented packet")
+	}
+}
+
+func TestEncodeUDPDatagramFrameRejectsInvalidPort(t *testing.T) {
+	if _, err := common.EncodeUDPDatagramFrame("example.com", 70000, []byte("x")); err == nil {
+		t.Fatal("EncodeUDPDatagramFrame() unexpectedly accepted invalid port")
+	}
+}
+
+func TestDecodeSOCKS5UDPPacketRoundTripIPv6(t *testing.T) {
+	payload := []byte("udp")
+	frame, err := common.EncodeSOCKS5UDPPacket(common.UDPDatagramPacket{Host: net.ParseIP("2001:db8::2").String(), Port: 1234, Payload: payload})
+	if err != nil {
+		t.Fatalf("EncodeSOCKS5UDPPacket() error = %v", err)
+	}
+	pkt, err := common.DecodeSOCKS5UDPHeader(frame)
+	if err != nil {
+		t.Fatalf("DecodeSOCKS5UDPHeader() error = %v", err)
+	}
+	if pkt.Host != net.ParseIP("2001:db8::2").String() || pkt.Port != 1234 || !bytes.Equal(pkt.Payload, payload) {
+		t.Fatalf("decoded = %+v payload=%q", pkt, pkt.Payload)
 	}
 }
 

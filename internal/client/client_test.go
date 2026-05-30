@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openlibrecommunity/olcrtc/internal/common"
 	"github.com/openlibrecommunity/olcrtc/internal/control"
 	cryptopkg "github.com/openlibrecommunity/olcrtc/internal/crypto"
 	"github.com/openlibrecommunity/olcrtc/internal/muxconn"
@@ -235,15 +236,17 @@ func TestSocks5RequestIPv4(t *testing.T) {
 	done := make(chan struct {
 		addr string
 		port int
+		cmd  byte
 		err  error
 	}, 1)
 	go func() {
-		addr, port, err := c.socks5Request(server)
+		addr, port, cmd, err := c.socks5Request(server)
 		done <- struct {
 			addr string
 			port int
+			cmd  byte
 			err  error
-		}{addr: addr, port: port, err: err}
+		}{addr: addr, port: port, cmd: cmd, err: err}
 	}()
 
 	req := []byte{5, 1, 0, 1, 127, 0, 0, 1}
@@ -273,15 +276,17 @@ func TestSocks5RequestDomain(t *testing.T) {
 	done := make(chan struct {
 		addr string
 		port int
+		cmd  byte
 		err  error
 	}, 1)
 	go func() {
-		addr, port, err := c.socks5Request(server)
+		addr, port, cmd, err := c.socks5Request(server)
 		done <- struct {
 			addr string
 			port int
+			cmd  byte
 			err  error
-		}{addr: addr, port: port, err: err}
+		}{addr: addr, port: port, cmd: cmd, err: err}
 	}()
 
 	req := make([]byte, 0, 16)
@@ -302,6 +307,75 @@ func TestSocks5RequestDomain(t *testing.T) {
 	}
 }
 
+func TestSocks5RequestIPv6(t *testing.T) {
+	c := &Client{}
+	server, client := net.Pipe()
+	defer func() {
+		_ = server.Close()
+		_ = client.Close()
+	}()
+
+	done := make(chan struct {
+		addr string
+		port int
+		cmd  byte
+		err  error
+	}, 1)
+	go func() {
+		addr, port, cmd, err := c.socks5Request(server)
+		done <- struct {
+			addr string
+			port int
+			cmd  byte
+			err  error
+		}{addr: addr, port: port, cmd: cmd, err: err}
+	}()
+
+	req := []byte{5, 1, 0, 4}
+	req = append(req, net.ParseIP("2001:db8::1").To16()...)
+	port := make([]byte, 2)
+	binary.BigEndian.PutUint16(port, 5353)
+	if _, err := client.Write(append(req, port...)); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("socks5Request() error = %v", res.err)
+	}
+	if res.addr != net.ParseIP("2001:db8::1").String() || res.port != 5353 {
+		t.Fatalf("socks5Request() = (%q, %d), want (%s, 5353)", res.addr, res.port, net.ParseIP("2001:db8::1").String())
+	}
+}
+
+func TestSOCKS5UDPHeaderRoundTripIPv6(t *testing.T) {
+	payload := []byte("udp")
+	frame, err := common.EncodeSOCKS5UDPPacket(common.UDPDatagramPacket{Host: net.ParseIP("2001:db8::2").String(), Port: 1234, Payload: payload})
+	if err != nil {
+		t.Fatalf("EncodeSOCKS5UDPPacket() error = %v", err)
+	}
+	pkt, err := common.DecodeSOCKS5UDPHeader(frame)
+	if err != nil {
+		t.Fatalf("DecodeSOCKS5UDPHeader() error = %v", err)
+	}
+	if pkt.Host != net.ParseIP("2001:db8::2").String() || pkt.Port != 1234 || !bytes.Equal(pkt.Payload, payload) {
+		t.Fatalf("decoded = %+v payload=%q", pkt, pkt.Payload)
+	}
+}
+
+func TestSOCKS5UDPHeaderRejectsFragmentedPacket(t *testing.T) {
+	frame := []byte{0, 0, 1, 1, 127, 0, 0, 1, 0, 53, 1}
+	if _, err := common.DecodeSOCKS5UDPHeader(frame); err == nil {
+		t.Fatal("DecodeSOCKS5UDPHeader() unexpectedly accepted fragmented packet")
+	}
+}
+
+func TestUDPDatagramFrameRejectsInvalidPort(t *testing.T) {
+	if _, err := common.EncodeUDPDatagramFrame("example.com", 70000, []byte("x")); err == nil {
+		t.Fatal("EncodeUDPDatagramFrame() unexpectedly accepted invalid port")
+	}
+}
+
 func TestSocks5RequestRejectsCommandAndAddressType(t *testing.T) {
 	c := &Client{}
 	server, client := net.Pipe()
@@ -312,7 +386,7 @@ func TestSocks5RequestRejectsCommandAndAddressType(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := c.socks5Request(server)
+		_, _, _, err := c.socks5Request(server)
 		done <- err
 	}()
 
@@ -332,7 +406,7 @@ func TestSocks5RequestRejectsCommandAndAddressType(t *testing.T) {
 
 	done = make(chan error, 1)
 	go func() {
-		_, _, err := c.socks5Request(server2)
+		_, _, _, err := c.socks5Request(server2)
 		done <- err
 	}()
 
@@ -355,7 +429,7 @@ func TestSocks5RequestReadPortError(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := c.socks5Request(server)
+		_, _, _, err := c.socks5Request(server)
 		done <- err
 	}()
 

@@ -7,7 +7,7 @@ set -e
 PODMAN_ID=$(tr -dc 'a-z0-9' </dev/urandom | head -c 8)
 CONTAINER_NAME="olcrtc-server-$PODMAN_ID"
 IMAGE_NAME="docker.io/library/golang:1.26-alpine3.22"
-REPO_URL="https://github.com/openlibrecommunity/olcrtc.git"
+LOCAL_REPO="${OLCRTC_LOCAL_REPO:-$(cd "$(dirname "$0")/.." && pwd)}"
 WORK_DIR="/tmp/olcrtc-deploy-$PODMAN_ID"
 BRANCH="master"
 NO_CACHE=0
@@ -316,8 +316,34 @@ fi
 mkdir -p "$GOMOD_CACHE" "$GO_BUILD_CACHE"
 echo "[*] Using Go cache: $CACHE_DIR"
 
-echo "[*] Cloning repository..."
-git clone --depth 1 --recurse-submodules --branch "$BRANCH" "$REPO_URL" "$WORK_DIR"
+if [ ! -d "$LOCAL_REPO" ] || [ ! -f "$LOCAL_REPO/go.mod" ] || [ ! -d "$LOCAL_REPO/cmd" ] || [ ! -d "$LOCAL_REPO/internal" ]; then
+    echo "[X] Local repository not found or incomplete: $LOCAL_REPO"
+    echo "    Set OLCRTC_LOCAL_REPO to the extracted olcrtc source path."
+    exit 1
+fi
+
+if [ "$BRANCH" != "master" ]; then
+    echo "[*] Note: --branch is ignored when using local repository source"
+fi
+
+echo "[*] Copying local repository: $LOCAL_REPO"
+cp -a "$LOCAL_REPO/." "$WORK_DIR/"
+rm -rf "$WORK_DIR/.git"
+chmod +x "$WORK_DIR/script"/*.sh 2>/dev/null || true
+chmod +x "$WORK_DIR/script/docker"/*.sh 2>/dev/null || true
+
+if [ ! -f "$WORK_DIR/go.mod" ] || [ ! -f "$WORK_DIR/go.sum" ] || [ ! -f "$WORK_DIR/Dockerfile" ] || [ ! -f "$WORK_DIR/script/srv.sh" ]; then
+    echo "[X] Local repository copy looks incomplete: $WORK_DIR"
+    exit 1
+fi
+
+if ! command grep -q 'socks5CmdUDPAssociate' "$WORK_DIR/internal/client/client.go" || \
+   ! command grep -q 'dispatchUDP' "$WORK_DIR/internal/server/server.go" || \
+   ! command grep -q 'NewUDPListener' "$WORK_DIR/internal/protect/protect.go" || \
+   [ ! -f "$WORK_DIR/internal/common/framing.go" ]; then
+    echo "[X] Local repository copy does not include required UDP changes"
+    exit 1
+fi
 
 echo "[*] Pulling Go image..."
 podman pull "$IMAGE_NAME"

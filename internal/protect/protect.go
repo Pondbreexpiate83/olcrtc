@@ -65,6 +65,13 @@ func NewDialer() *net.Dialer {
 	}
 }
 
+// NewUDPListener returns a net.ListenConfig that creates protected UDP sockets.
+func NewUDPListener() *net.ListenConfig {
+	return &net.ListenConfig{
+		Control: controlFunc,
+	}
+}
+
 // NewTLSConfig returns the shared TLS policy for provider HTTP/WebSocket clients.
 func NewTLSConfig() *tls.Config {
 	return &tls.Config{MinVersion: tls.VersionTLS12}

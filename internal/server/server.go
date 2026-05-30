@@ -10,6 +10,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,14 +18,19 @@ import (
 	"github.com/openlibrecommunity/olcrtc/internal/crypto"
 	"github.com/openlibrecommunity/olcrtc/internal/handshake"
 	"github.com/openlibrecommunity/olcrtc/internal/logger"
+	"github.com/openlibrecommunity/olcrtc/internal/common"
 	"github.com/openlibrecommunity/olcrtc/internal/muxconn"
 	"github.com/openlibrecommunity/olcrtc/internal/names"
+	"github.com/openlibrecommunity/olcrtc/internal/protect"
 	"github.com/openlibrecommunity/olcrtc/internal/runtime"
 	"github.com/openlibrecommunity/olcrtc/internal/transport"
 	"github.com/xtaci/smux"
 )
 
-const connectCommand = "connect"
+const (
+	connectCommand = "connect"
+	udpCommand     = "udp"
+)
 
 var (
 	// ErrKeyRequired re-exports runtime.ErrKeyRequired for compatibility with
@@ -97,9 +103,10 @@ type peerSession struct {
 
 // ConnectRequest is a message from the client to establish a new connection.
 type ConnectRequest struct {
-	Cmd  string `json:"cmd"`
-	Addr string `json:"addr"`
-	Port int    `json:"port"`
+	Cmd   string `json:"cmd"`
+	Addr  string `json:"addr"`
+	Port  int    `json:"port"`
+	Proto string `json:"proto,omitempty"`
 }
 
 // Config holds runtime configuration for [Run].
@@ -833,7 +840,7 @@ func parseConnectRequest(buf []byte) (ConnectRequest, bool) {
 	if err := json.Unmarshal(buf, &req); err != nil {
 		return req, false
 	}
-	if req.Cmd != connectCommand {
+	if req.Cmd != connectCommand && req.Cmd != udpCommand {
 		return req, false
 	}
 	return req, true
@@ -847,7 +854,12 @@ func defaultAuthHook(_ string, _ map[string]any) (string, error) {
 
 func (s *Server) dispatch(stream *smux.Stream, req ConnectRequest, sessionID string) {
 	addr := net.JoinHostPort(req.Addr, strconv.Itoa(req.Port))
-	logger.Infof("sid=%d connect %s", stream.ID(), addr)
+	logger.Infof("sid=%d dispatch cmd=%s proto=%s addr=%s", stream.ID(), req.Cmd, req.Proto, addr)
+
+	if req.Cmd == udpCommand || req.Proto == "udp" {
+		s.dispatchUDP(stream, req, sessionID)
+		return
+	}
 
 	dialStart := time.Now()
 	conn, err := s.dial(req)
@@ -885,6 +897,91 @@ func (s *Server) dispatch(stream *smux.Stream, req ConnectRequest, sessionID str
 	if s.onTraffic != nil {
 		s.onTraffic(sessionID, addr, bytesIn, bytesOut)
 	}
+}
+
+func (s *Server) dispatchUDP(stream *smux.Stream, req ConnectRequest, sessionID string) {
+	requestedAddr := net.JoinHostPort(req.Addr, strconv.Itoa(req.Port))
+
+	conn, err := s.listenUDP()
+	if err != nil {
+		logger.Infof("sid=%d udp listen failed for %s: %v", stream.ID(), requestedAddr, err)
+		return
+	}
+	defer func() { _ = conn.Close() }()
+
+	logger.Infof("sid=%d udp relay ready requested_dst=%s local=%s", stream.ID(), requestedAddr, conn.LocalAddr())
+
+	if _, err := stream.Write([]byte{0x00}); err != nil {
+		return
+	}
+
+	var bytesOut atomic.Uint64
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
+			pkt, err := common.ReadUDPDatagramFrame(stream, common.UDPFrameMaxLen)
+			_ = stream.SetReadDeadline(time.Time{})
+			if err != nil {
+				return
+			}
+			udpAddr, rerr := net.ResolveUDPAddr("udp", net.JoinHostPort(pkt.Host, strconv.Itoa(pkt.Port)))
+			if rerr != nil {
+				logger.Warnf("sid=%d udp resolve failed host=%s port=%d: %v", stream.ID(), pkt.Host, pkt.Port, rerr)
+				continue
+			}
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			_, werr := conn.WriteToUDP(pkt.Payload, udpAddr)
+			_ = conn.SetWriteDeadline(time.Time{})
+			if werr != nil {
+				return
+			}
+			if len(pkt.Payload) > 0 {
+				bytesOut.Add(uint64(len(pkt.Payload)))
+			}
+		}
+	}()
+
+	buf := make([]byte, 64*1024)
+	var bytesIn uint64
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		n, src, rerr := conn.ReadFromUDP(buf)
+		_ = conn.SetReadDeadline(time.Time{})
+		if n > 0 {
+			pkt := common.UDPDatagramPacket{Host: src.IP.String(), Port: src.Port, Payload: append([]byte(nil), buf[:n]...)}
+			if werr := common.WriteUDPDatagramPacket(stream, pkt); werr != nil {
+				break
+			}
+			bytesIn += uint64(n)
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	_ = stream.Close()
+	<-done
+	if s.onTraffic != nil {
+		s.onTraffic(sessionID, requestedAddr, bytesIn, bytesOut.Load())
+	}
+}
+
+func (s *Server) listenUDP() (*net.UDPConn, error) {
+	if s.socksProxyAddr != "" {
+		return nil, errors.New("udp over upstream socks5 proxy is not implemented")
+	}
+	lc := protect.NewUDPListener()
+	pc, err := lc.ListenPacket(context.Background(), "udp", ":0")
+	if err != nil {
+		return nil, fmt.Errorf("udp listen: %w", err)
+	}
+	udpConn, ok := pc.(*net.UDPConn)
+	if !ok {
+		_ = pc.Close()
+		return nil, errors.New("listen did not return *net.UDPConn")
+	}
+	return udpConn, nil
 }
 
 func (s *Server) dial(req ConnectRequest) (net.Conn, error) {
@@ -982,6 +1079,7 @@ func (s *Server) socks5Authenticate(conn net.Conn) error {
 	}
 	return nil
 }
+
 
 func (s *Server) socks5SendCredentials(conn net.Conn) error {
 	user := s.socksProxyUser
